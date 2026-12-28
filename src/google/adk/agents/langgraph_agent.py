@@ -30,6 +30,7 @@ from typing_extensions import override
 from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..sessions._session_util import derive_scoped_session_id
+from ..utils.content_utils import extract_text_from_content
 from .base_agent import BaseAgent
 from .invocation_context import InvocationContext
 
@@ -57,6 +58,17 @@ def _get_thread_id(app_name: str, user_id: str, session_id: str) -> str:
   return derive_scoped_session_id(app_name, user_id, session_id)
 
 
+def _to_human_message(content: types.Content) -> HumanMessage:
+  """Converts user content to a message holding the text of all its parts.
+
+  Content without text, such as a lone file, becomes an empty message so that
+  the graph still sees the turn.
+  """
+  # The parts of a user message are separate pieces of text, so they are spaced
+  # apart. The parts of a model reply are chunks of one text and are not.
+  return HumanMessage(content=extract_text_from_content(content, splitter=' '))
+
+
 def _get_last_human_messages(
     events: list[Event],
 ) -> list[HumanMessage | AIMessage]:
@@ -73,7 +85,7 @@ def _get_last_human_messages(
     if messages and event.author != 'user':
       break
     if event.author == 'user' and event.content and event.content.parts:
-      messages.append(HumanMessage(content=event.content.parts[0].text))
+      messages.append(_to_human_message(event.content))
   return list(reversed(messages))
 
 
@@ -198,7 +210,9 @@ class LangGraphAgent(BaseAgent):
       if not event.content or not event.content.parts:
         continue
       if event.author == 'user':
-        messages.append(HumanMessage(content=event.content.parts[0].text))
+        messages.append(_to_human_message(event.content))
       elif event.author == self.name:
-        messages.append(AIMessage(content=event.content.parts[0].text))
+        messages.append(
+            AIMessage(content=extract_text_from_content(event.content))
+        )
     return messages

@@ -29,6 +29,7 @@ from google.genai import types
 from langchain_core.messages import AIMessage
 from langchain_core.messages import HumanMessage
 from langchain_core.messages import SystemMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import MessagesState
 from langgraph.graph import StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -367,6 +368,102 @@ async def test_langgraph_agent_reads_text_from_content_blocks():
 
   assert len(events) == 1
   assert events[0].content.parts[0].text == "Sunny today."
+
+
+async def _run_and_get_graph_messages(events, checkpointer=None):
+  """Runs the agent on a real graph and returns the messages it received."""
+  observed_messages = []
+
+  def respond(state: MessagesState) -> dict[str, list[AIMessage]]:
+    observed_messages.extend(state["messages"])
+    return {"messages": [AIMessage(content="test response")]}
+
+  graph_builder = StateGraph(MessagesState)
+  graph_builder.add_node("respond", respond)
+  graph_builder.set_entry_point("respond")
+  graph_builder.set_finish_point("respond")
+  agent = LangGraphAgent(
+      name="weather_agent",
+      graph=graph_builder.compile(checkpointer=checkpointer),
+  )
+  parent_context = _make_parent_context("test_app", "test_user", "session-id")
+  parent_context.session.events = events
+
+  async for _ in agent.run_async(parent_context):
+    pass
+
+  return [(message.type, message.content) for message in observed_messages]
+
+
+def _make_event(author, *parts):
+  return Event(
+      invocation_id="test_invocation_id",
+      author=author,
+      content=types.Content(
+          role="user" if author == "user" else "model", parts=list(parts)
+      ),
+  )
+
+
+@pytest.mark.parametrize("use_checkpointer", [True, False])
+@pytest.mark.parametrize(
+    "parts, expected_text",
+    [
+        pytest.param(
+            [
+                types.Part.from_text(text='[Uploaded Artifact: "map.png"]'),
+                types.Part.from_text(text="Will it rain here?"),
+            ],
+            '[Uploaded Artifact: "map.png"] Will it rain here?',
+            id="several_text_parts",
+        ),
+        pytest.param(
+            [
+                types.Part.from_bytes(data=b"map", mime_type="image/png"),
+                types.Part.from_text(text="Will it rain here?"),
+            ],
+            "Will it rain here?",
+            id="file_before_text",
+        ),
+        pytest.param(
+            [types.Part.from_bytes(data=b"map", mime_type="image/png")],
+            "",
+            id="file_only",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_message_keeps_text_from_every_part(
+    parts, expected_text, use_checkpointer
+):
+  """The text reaches the graph wherever it sits among the parts."""
+  messages = await _run_and_get_graph_messages(
+      [_make_event("user", *parts)],
+      checkpointer=InMemorySaver() if use_checkpointer else None,
+  )
+
+  assert messages == [("human", expected_text)]
+
+
+@pytest.mark.asyncio
+async def test_earlier_reply_keeps_text_from_every_part_without_thoughts():
+  """An earlier reply is replayed whole, minus the model's thoughts."""
+  messages = await _run_and_get_graph_messages([
+      _make_event("user", types.Part.from_text(text="Weather today?")),
+      _make_event(
+          "weather_agent",
+          types.Part(text="Checking the forecast.", thought=True),
+          types.Part.from_text(text="Sunny"),
+          types.Part.from_text(text=" all day."),
+      ),
+      _make_event("user", types.Part.from_text(text="And tomorrow?")),
+  ])
+
+  assert messages == [
+      ("human", "Weather today?"),
+      ("ai", "Sunny all day."),
+      ("human", "And tomorrow?"),
+  ]
 
 
 def test_get_thread_id_is_stable_across_processes():
